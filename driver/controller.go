@@ -59,6 +59,12 @@ type Driver struct {
 
 	validateAttachment bool
 
+	// deviceWaitInterval and deviceWaitTimeout bound how long the node plugin
+	// waits for a block device to appear. Zero values use the defaults.
+	// Tests set short values so a missing device does not stall the suite.
+	deviceWaitInterval time.Duration
+	deviceWaitTimeout  time.Duration
+
 	vpc             string
 	clusterIdentity string
 	projectId       string

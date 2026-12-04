@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,8 @@ func TestNodeStageVolume(t *testing.T) {
 				mounter:            mockMounter,
 				log:                slog.New(slog.NewTextHandler(os.Stdout, nil)),
 				validateAttachment: true,
+				deviceWaitInterval: time.Millisecond,
+				deviceWaitTimeout:  5 * time.Millisecond,
 			}
 
 			resp, err := driver.NodeStageVolume(context.Background(), tt.req)

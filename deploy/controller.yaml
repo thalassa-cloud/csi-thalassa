@@ -109,7 +109,8 @@ spec:
             - --v=5
             - --reconcile-sync=30m
             - --timeout=3m
-            - --retry-interval-max=1m
+            - --retry-interval-start=1s
+            - --retry-interval-max=5s
           resources: {}
           env:
             - name: ADDRESS
