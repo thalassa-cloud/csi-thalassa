@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"k8s.io/klog/v2"
 
@@ -39,6 +40,13 @@ const (
 
 	volumeModeBlock      = "block"
 	volumeModeFilesystem = "filesystem"
+
+	// defaultDeviceWaitInterval and defaultDeviceWaitTimeout bound the node
+	// wait for the by-id symlink after the controller reports the volume
+	// attached. The first check is immediate, so a device that is already
+	// present adds no delay.
+	defaultDeviceWaitInterval = 200 * time.Millisecond
+	defaultDeviceWaitTimeout  = 5 * time.Second
 )
 
 var (
@@ -108,15 +116,13 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 			break
 		}
 	}
+	if err := d.waitForBlockDevice(ctx, source); err != nil {
+		return nil, status.Error(codes.Internal, fmt.Sprintf("error retrieving the attachement status %q: %s", source, err))
+	}
+
 	if noFormat {
 		log.Info("skipping formatting the source device")
 	} else {
-		if d.validateAttachment {
-			if err := d.mounter.IsAttached(source); err != nil {
-				return nil, status.Error(codes.Internal, fmt.Sprintf("error retrieving the attachement status %q: %s", source, err))
-			}
-		}
-
 		formatted, err := d.mounter.IsFormatted(source)
 		if err != nil {
 			return nil, err
@@ -228,7 +234,7 @@ func (d *Driver) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolu
 	var err error
 	switch req.GetVolumeCapability().GetAccessType().(type) {
 	case *csi.VolumeCapability_Block:
-		err = d.nodePublishVolumeForBlock(req, options, log)
+		err = d.nodePublishVolumeForBlock(ctx, req, options, log)
 	case *csi.VolumeCapability_Mount:
 		err = d.nodePublishVolumeForFileSystem(req, options, log)
 	default:
@@ -479,9 +485,8 @@ func (d *Driver) nodePublishVolumeForFileSystem(req *csi.NodePublishVolumeReques
 	return nil
 }
 
-func (d *Driver) nodePublishVolumeForBlock(req *csi.NodePublishVolumeRequest, mountOptions []string, log *slog.Logger) error {
-
-	source, err := findAbsoluteDeviceByIDPath(req.VolumeId)
+func (d *Driver) nodePublishVolumeForBlock(ctx context.Context, req *csi.NodePublishVolumeRequest, mountOptions []string, log *slog.Logger) error {
+	source, err := d.waitForAbsoluteDevice(ctx, req.VolumeId)
 	if err != nil {
 		return status.Errorf(codes.Internal, "Failed to find device path for volume %s. %v", req.VolumeId, err)
 	}
@@ -504,6 +509,80 @@ func (d *Driver) nodePublishVolumeForBlock(req *csi.NodePublishVolumeRequest, mo
 	}
 
 	return nil
+}
+
+// waitForBlockDevice waits until the by-id path exists. When attachment
+// validation is enabled it also waits until sysfs reports the device as running.
+func (d *Driver) waitForBlockDevice(ctx context.Context, source string) error {
+	return waitUntil(ctx, d.deviceWaitInterval, d.deviceWaitTimeout, func() error {
+		if d.validateAttachment {
+			return d.mounter.IsAttached(source)
+		}
+		if _, err := os.Stat(source); err != nil {
+			return fmt.Errorf("source device %q does not exist or is not accessible: %w", source, err)
+		}
+		return nil
+	})
+}
+
+// waitForAbsoluteDevice resolves the by-id symlink, retrying while udev creates it.
+func (d *Driver) waitForAbsoluteDevice(ctx context.Context, volumeID string) (string, error) {
+	var resolved string
+	err := waitUntil(ctx, d.deviceWaitInterval, d.deviceWaitTimeout, func() error {
+		path, err := findAbsoluteDeviceByIDPath(volumeID)
+		if err != nil {
+			return err
+		}
+		resolved = path
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	return resolved, nil
+}
+
+// waitUntil runs check immediately and then every interval until it succeeds,
+// timeout elapses, or ctx is cancelled. A zero interval or timeout uses the
+// node device-wait defaults.
+func waitUntil(ctx context.Context, interval, timeout time.Duration, check func() error) error {
+	if interval <= 0 {
+		interval = defaultDeviceWaitInterval
+	}
+	if timeout <= 0 {
+		timeout = defaultDeviceWaitTimeout
+	}
+
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		lastErr = check()
+		if lastErr == nil {
+			return nil
+		}
+
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return lastErr
+		}
+
+		sleep := interval
+		if sleep > remaining {
+			sleep = remaining
+		}
+
+		timer := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
 }
 
 // getDeviceByIDPath returns the absolute path of the attached volume for the given
